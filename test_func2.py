@@ -250,6 +250,28 @@ def find_expression(
     Returns:
         Expression string (e.g. "8 - 1 - 5") or None if not found.
     """
+    # Progressive base expansion: for large digit sets (>4 unique digits),
+    # try 1-digit bases first, then 2-digit, then 3-digit.
+    # This avoids the N²·|ops| blowup from 999 bases when only 10 are needed.
+    # Skip for shortest mode (needs full search space for global optimum).
+    n_unique = len(set(digits))
+    if n_unique > 4 and max_digit_len > 1 and not shortest:
+        for ml in range(1, max_digit_len + 1):
+            r = _find_core(digits, operators, target, ml, shortest)
+            if r is not None:
+                return r
+        return None
+    return _find_core(digits, operators, target, max_digit_len, shortest)
+
+
+def _find_core(
+    digits: List[int],
+    operators: List[str],
+    target: Union[int, float],
+    max_digit_len: int,
+    shortest: bool,
+) -> Optional[str]:
+    """Core search algorithm: BFS + MITM."""
     # Normalize target: int stays int, float→Fraction for exact comparison
     tf = target if isinstance(target, int) else Fraction(target).limit_denominator(10**9)
     ops = _get_ops(operators)
