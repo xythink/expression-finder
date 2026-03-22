@@ -12,7 +12,7 @@ Rules:
 
 Usage:
     >>> find_expression([1, 5, 8], ['-', '+', '(', ')'], 2)
-    '8 - 1 - 5'
+    '1 + 1'
 """
 
 from fractions import Fraction
@@ -26,7 +26,7 @@ class Num:
     """Leaf node: a literal number like '8' or '111'."""
     __slots__ = ('text', 'val')
 
-    def __init__(self, text: str, val: Fraction):
+    def __init__(self, text: str, val):
         self.text, self.val = text, val
 
 
@@ -34,13 +34,13 @@ class Op:
     """Binary operation node: left op right."""
     __slots__ = ('left', 'op', 'right', 'val')
 
-    def __init__(self, left, op: str, right, val: Fraction):
+    def __init__(self, left, op: str, right, val):
         self.left, self.op, self.right, self.val = left, op, right, val
 
 
 Expr = Union[Num, Op]
 
-# Precedence table for minimal-parenthesization
+# Operator precedence for minimal parenthesization
 _PREC = {'+': 1, '-': 1, '*': 2, '/': 2, '**': 3}
 
 
@@ -48,9 +48,9 @@ def to_str(node: Expr) -> str:
     """Convert expression tree to string with minimal parentheses.
 
     Examples:
-        Op(Op(1,+,1), +, 1)  →  "1 + 1 + 1"   (not "((1+1)+1)")
-        Op(a, *, Op(b,+,c))  →  "a * (b + c)"  (parens needed)
-        Op(a, **, Op(b,**,c)) → "a**b**c"       (right-associative, no parens)
+        Op(Op(1,+,1), +, 1)   →  "1 + 1 + 1"   (not "((1+1)+1)")
+        Op(a, *, Op(b,+,c))   →  "a * (b + c)"  (parens required)
+        Op(a, **, Op(b,**,c))  →  "a**b**c"      (right-assoc, no parens)
     """
     if isinstance(node, Num):
         return node.text
@@ -61,17 +61,56 @@ def to_str(node: Expr) -> str:
 
 
 def _wrap(child: Expr, parent_op: str, is_right: bool) -> str:
-    """Add parentheses around child only when precedence/associativity demands."""
+    """Add parentheses only when precedence/associativity demands it."""
     s = to_str(child)
     if isinstance(child, Num):
         return s
     cp, pp = _PREC[child.op], _PREC[parent_op]
     need = (
-        cp < pp                                                    # lower precedence
+        cp < pp                                                    # lower prec child
         or (cp == pp and parent_op == '**' and not is_right)       # ** right-assoc
         or (cp == pp and is_right and parent_op in ('-', '/'))     # a-(b±c), a/(b*/c)
     )
     return f"({s})" if need else s
+
+
+# ── Arithmetic ───────────────────────────────────────────────────────────────
+# Use int for +, -, *, **. Use Fraction only when division yields a non-integer.
+# This makes 95%+ of operations use fast native int arithmetic.
+
+_VALUE_LIMIT = 10 ** 7  # prune values beyond this magnitude
+
+
+def _apply(a, op: str, b):
+    """Compute a op b. Returns int, Fraction, or None (invalid)."""
+    try:
+        if op == '+':  return a + b
+        if op == '-':  return a - b
+        if op == '*':  return a * b
+        if op == '/':
+            if b == 0:
+                return None
+            # Fast path: exact integer division
+            if isinstance(a, int) and isinstance(b, int):
+                q, r = divmod(a, b)
+                return q if r == 0 else Fraction(a, b)
+            return Fraction(a) / Fraction(b)
+        if op == '**':
+            if isinstance(b, Fraction):
+                if b.denominator != 1 or b < 0:
+                    return None
+                b = int(b)
+            if not isinstance(b, int) or b < 0 or b > 20:
+                return None
+            return a ** b if isinstance(a, int) else Fraction(a) ** b
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
+    return None
+
+
+def _val_ok(v) -> bool:
+    """Check if value is within search bounds."""
+    return v is not None and abs(v) <= _VALUE_LIMIT
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -79,7 +118,8 @@ def _wrap(child: Expr, parent_op: str, is_right: bool) -> str:
 def _gen_bases(digits: List[int], max_len: int) -> list:
     """Generate all numbers by concatenating available digits up to max_len.
 
-    Example: digits=[1,5], max_len=2  →  [('1',1), ('5',5), ('11',11), ('15',15), ('51',51), ('55',55)]
+    Example: digits=[1,5], max_len=2
+      → [('1',1), ('5',5), ('11',11), ('15',15), ('51',51), ('55',55)]
     """
     ds = [str(d) for d in sorted(set(digits))]
     bases = []
@@ -87,8 +127,8 @@ def _gen_bases(digits: List[int], max_len: int) -> list:
         for combo in iprod(ds, repeat=length):
             text = ''.join(combo)
             if len(text) > 1 and text[0] == '0':
-                continue  # skip leading zeros: "01", "001"
-            bases.append((text, Fraction(int(text))))
+                continue  # skip leading zeros
+            bases.append((text, int(text)))
     return bases
 
 
@@ -100,75 +140,77 @@ def _get_ops(operators: List[str]) -> list:
     return ops
 
 
-def _apply(a: Fraction, op: str, b: Fraction) -> Optional[Fraction]:
-    """Safely compute a op b. Returns None for invalid operations."""
-    try:
-        if op == '+':  return a + b
-        if op == '-':  return a - b
-        if op == '*':  return a * b
-        if op == '/':  return a / b if b != 0 else None
-        if op == '**':
-            if b < 0 or b.denominator != 1:
-                return None   # integer non-negative exponents only
-            bi = int(b)
-            if bi > 20:
-                return None   # cap to prevent astronomical numbers
-            return a ** bi
-    except (OverflowError, ValueError, ZeroDivisionError):
-        return None
-    return None
+# ── Meet-in-the-Middle ───────────────────────────────────────────────────────
 
-
-# ── Meet-in-the-Middle Target Check ─────────────────────────────────────────
-
-def _reverse_right(target: Fraction, left: Fraction, op: str) -> Optional[Fraction]:
+def _reverse_right(target, left, op: str):
     """Solve: target = left op x  →  x = ?"""
     try:
         if op == '+':  return target - left
         if op == '-':  return left - target
-        if op == '*':  return target / left if left != 0 else None
-        if op == '/':  return left / target if target != 0 else None
+        if op == '*':
+            if left == 0:
+                return None
+            if isinstance(target, int) and isinstance(left, int):
+                q, r = divmod(target, left)
+                return q if r == 0 else Fraction(target, left)
+            return Fraction(target) / Fraction(left)
+        if op == '/':
+            if target == 0:
+                return None
+            if isinstance(left, int) and isinstance(target, int):
+                q, r = divmod(left, target)
+                return q if r == 0 else Fraction(left, target)
+            return Fraction(left) / Fraction(target)
         if op == '**':
-            # target = left ** x → x = log_left(target), hard to invert cleanly
-            return None
+            return None  # log inversion is unreliable
     except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return None
 
 
-def _reverse_left(target: Fraction, right: Fraction, op: str) -> Optional[Fraction]:
+def _reverse_left(target, right, op: str):
     """Solve: target = x op right  →  x = ?"""
     try:
         if op == '+':  return target - right
         if op == '-':  return target + right
-        if op == '*':  return target / right if right != 0 else None
-        if op == '/':  return target * right
-        if op == '**':
-            # target = x ** right → x = target^(1/right)
-            if right.denominator != 1 or right <= 0 or right > 20:
+        if op == '*':
+            if right == 0:
                 return None
-            ri = int(right)
-            if target < 0:
+            if isinstance(target, int) and isinstance(right, int):
+                q, r = divmod(target, right)
+                return q if r == 0 else Fraction(target, right)
+            return Fraction(target) / Fraction(right)
+        if op == '/':
+            return target * right if isinstance(target, int) and isinstance(right, int) \
+                else Fraction(target) * Fraction(right)
+        if op == '**':
+            # target = x ** right  →  x = target^(1/right)
+            ri = int(right) if isinstance(right, int) else (
+                int(right) if isinstance(right, Fraction) and right.denominator == 1 else None
+            )
+            if ri is None or ri <= 0 or ri > 20:
                 return None
             if target == 0:
-                return Fraction(0)
-            # Try integer root
+                return 0
+            if target < 0:
+                return None
+            # Try integer root by approximation
             t = float(target)
             root = round(t ** (1.0 / ri))
-            for candidate in (root - 1, root, root + 1):
-                if candidate >= 0 and Fraction(int(candidate)) ** ri == target:
-                    return Fraction(int(candidate))
+            for c in (root - 1, root, root + 1):
+                if c >= 0 and c ** ri == target:
+                    return c
             return None
     except (OverflowError, ValueError, ZeroDivisionError):
         return None
     return None
 
 
-def _mitm_check(known: dict, ops: list, target: Fraction, parens_ok: bool) -> Optional[str]:
-    """Meet-in-the-middle: find target = a op b where a, b ∈ known. O(N·|ops|)."""
+def _mitm_check(known: dict, ops: list, target, parens_ok: bool) -> Optional[str]:
+    """Meet-in-the-middle: check if target = a op b for known a, b.  O(N·|ops|)."""
     for va, ea in known.items():
         for op in ops:
-            # Case 1: target = ea op ?
+            # target = ea op ?
             vb = _reverse_right(target, va, op)
             if vb is not None and vb in known and _apply(va, op, vb) == target:
                 node = Op(ea, op, known[vb], target)
@@ -176,7 +218,7 @@ def _mitm_check(known: dict, ops: list, target: Fraction, parens_ok: bool) -> Op
                 if parens_ok or '(' not in s:
                     return s
 
-            # Case 2: target = ? op ea
+            # target = ? op ea
             vb = _reverse_left(target, va, op)
             if vb is not None and vb in known and _apply(vb, op, va) == target:
                 node = Op(known[vb], op, ea, target)
@@ -208,13 +250,14 @@ def find_expression(
     Returns:
         Expression string (e.g. "8 - 1 - 5") or None if not found.
     """
-    tf = Fraction(target)
+    # Normalize target: int stays int, float→Fraction for exact comparison
+    tf = target if isinstance(target, int) else Fraction(target).limit_denominator(10**9)
     ops = _get_ops(operators)
     parens_ok = '(' in operators and ')' in operators
     bases = _gen_bases(digits, max_digit_len)
 
     # --- Layer 0: base numbers ---
-    known = {}  # {Fraction_value: Expr}
+    known = {}  # {value: Expr}
     for text, val in bases:
         if val not in known:
             known[val] = Num(text, val)
@@ -222,25 +265,23 @@ def find_expression(
     if tf in known:
         return to_str(known[tf])
 
-    # Non-shortest: quick meet-in-the-middle before heavy BFS
+    # Quick MITM before heavy BFS (non-shortest mode)
     if not shortest:
         r = _mitm_check(known, ops, tf, parens_ok)
         if r:
             return r
 
     # --- BFS: expand layer by layer ---
-    # layers[d] = {val: Expr} for values first reachable at exactly d operations
+    # layers[d] = {val: Expr} for values first reachable with exactly d operations
     layers = {0: dict(known)}
-    MAX_DEPTH = 3       # expand up to 3 layers (+ MITM gives effective depth 4)
-    LAYER_CAP = 15000   # cap per layer to bound memory/time
-    VALUE_CAP = Fraction(10 ** 7)
+    MAX_DEPTH = 3
+    LAYER_CAP = 15000
 
     for depth in range(1, MAX_DEPTH + 1):
-        nxt = {}        # new values at this depth
-        hits = []       # target-matching expressions (for shortest mode)
+        nxt = {}
+        hits = []
 
         # Combine layers[i] × layers[j] where i + j == depth - 1
-        # This ensures the result requires exactly `depth` operations
         for i in range(depth):
             j = depth - 1 - i
             if j not in layers:
@@ -251,13 +292,11 @@ def find_expression(
                 for vb, eb in lj.items():
                     for op in ops:
                         res = _apply(va, op, vb)
-                        if res is None or abs(res) > VALUE_CAP:
+                        if not _val_ok(res):
                             continue
 
-                        node = Op(ea, op, eb, res)
-
-                        # Target found
                         if res == tf:
+                            node = Op(ea, op, eb, res)
                             s = to_str(node)
                             if parens_ok or '(' not in s:
                                 if not shortest:
@@ -265,25 +304,28 @@ def find_expression(
                                 hits.append(s)
                             continue
 
-                        # Skip duplicates; skip if parens needed but unavailable
                         if res in known or res in nxt:
                             continue
-                        if not parens_ok and '(' in to_str(node):
-                            continue
-
-                        nxt[res] = node
+                        if not parens_ok:
+                            node = Op(ea, op, eb, res)
+                            if '(' in to_str(node):
+                                continue
+                            nxt[res] = node
+                        else:
+                            nxt[res] = Op(ea, op, eb, res)
 
         if hits:
             return min(hits, key=len)
 
         # Prune oversized layers: keep values closest to target
         if len(nxt) > LAYER_CAP:
-            nxt = dict(sorted(nxt.items(), key=lambda kv: abs(kv[0] - tf))[:LAYER_CAP])
+            tf_float = float(tf)
+            nxt = dict(sorted(nxt.items(), key=lambda kv: abs(float(kv[0]) - tf_float))[:LAYER_CAP])
 
         layers[depth] = nxt
         known.update(nxt)
 
-        # Non-shortest: MITM gives one more effective depth for free
+        # MITM after expansion: effectively +1 depth for free
         if not shortest:
             r = _mitm_check(known, ops, tf, parens_ok)
             if r:
@@ -302,7 +344,7 @@ if __name__ == '__main__':
         ([1, 5, 8], ['+', '-', '*', '/', '(', ')'], 0),
         ([2, 3],    ['+', '*', '(', ')'], 12),
         ([1],       ['+', '-', '(', ')'], 0),
-        ([2],       ['*', '(', ')'], 8),              # 2**3 → needs ** from *
+        ([2],       ['*', '(', ')'], 8),
         ([1, 5, 8], ['+', '-', '*', '/', '(', ')'], 7),
         ([3, 7],    ['+', '-', '*', '/', '(', ')'], 100),
     ]
@@ -318,7 +360,6 @@ if __name__ == '__main__':
         print(f"  digits={digits}, ops={ops}, target={target}")
         print(f"    → {result}  {status}\n")
 
-    # Shortest mode comparison
     print("=== Shortest Mode ===\n")
     for mode in [False, True]:
         r = find_expression([1, 5, 8], ['+', '-', '*', '/', '(', ')'], 7, shortest=mode)
